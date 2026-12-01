@@ -8,6 +8,9 @@
                                       needed once, and again after --rotate
     python cloud/deploy.py --vapid %USERPROFILE%/keys/almas-vapid.json
                                       store the web app's push key as the secret VAPID (same rules)
+    python cloud/deploy.py --meta     store %USERPROFILE%/keys/almas-meta-manager.txt as the secret META_TOKEN
+                                      (the Instagram + Facebook Page posts; same rules)
+The SocialClock Durable Object (the posting clock) is declared by the first upload that carries it (clock_v1 in .cloud.json).
 
 Writes cloud/.cloud.json ({url, ingest_secret, db}, gitignored) for the Vercel side, and the owner's admin key to
 %USERPROFILE%/keys/almas-admin.txt. Secrets are made on the first deploy or with --rotate; every other deploy keeps
@@ -42,6 +45,7 @@ COMPAT = "2026-09-01"
 LOCAL = HERE / ".cloud.json"
 KEYFILE = Path(os.environ.get("USERPROFILE", str(Path.home()))) / "keys" / "almas-admin.txt"
 KEY_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"  # no 0/o, 1/l/i: typeable on a phone
+META_KEY = Path(os.environ.get("USERPROFILE", str(Path.home()))) / "keys" / "almas-meta-manager.txt"
 
 
 def say(m):
@@ -194,7 +198,11 @@ def main():
         say("cloud/.cloud.json has no ingest secret for the existing Worker: making new secrets")
     bindings = [{"type": "d1", "name": "DB", "id": dbid},
                 {"type": "service", "name": "ARONIUM", "service": CATALOG_WORKER, "environment": "production"}]
+    # the social posting clock: a SQLite Durable Object (free plan); its class is declared once, by the first upload
+    bindings.append({"type": "durable_object_namespace", "name": "CLOCK", "class_name": "SocialClock"})
     metadata = {"main_module": "worker.js", "compatibility_date": COMPAT, "bindings": bindings}
+    if not local.get("clock_v1"):
+        metadata["migrations"] = {"new_tag": "clock-v1", "new_sqlite_classes": ["SocialClock"]}
     key = None
     if fresh:
         local["ingest_secret"] = secrets.token_urlsafe(32)
@@ -222,6 +230,15 @@ def main():
     if not out.get("success"):
         raise SystemExit("upload refused: %s" % json.dumps(out.get("errors"))[:400])
     say("worker uploaded (%d KB)%s" % (len(code) // 1024, ", new secrets" if fresh else ", secrets kept"))
+    local["clock_v1"] = True
+    if "--meta" in sys.argv:
+        # the Almas5 Manager system user's token, for the Instagram + Page posts: file to Worker secret, never printed
+        mt = META_KEY.read_text(encoding="utf-8").strip()
+        if len(mt) < 100 or any(c.isspace() for c in mt):
+            raise SystemExit("%s does not look like a Meta token" % META_KEY)
+        cf("PUT", "/accounts/%s/workers/scripts/%s/secrets" % (acc, NAME), tok,
+           {"name": "META_TOKEN", "text": mt, "type": "secret_text"}, "META_TOKEN secret")
+        say("social posts: Meta token stored as the Worker secret META_TOKEN")
     fcm = fcm_file()
     if fcm:
         # the Firebase service account that signs the app's notifications: sent once, kept by every later deploy
@@ -247,7 +264,8 @@ def main():
     sub = cf("GET", "/accounts/%s/workers/subdomain" % acc, tok)["subdomain"]
     local["url"] = "https://%s.%s.workers.dev" % (NAME, sub)
     local["db"] = dbid
-    LOCAL.write_bytes(json.dumps({"url": local["url"], "ingest_secret": local["ingest_secret"], "db": dbid}, indent=1).encode("utf-8"))
+    LOCAL.write_bytes(json.dumps({"url": local["url"], "ingest_secret": local["ingest_secret"], "db": dbid,
+                                  "clock_v1": bool(local.get("clock_v1"))}, indent=1).encode("utf-8"))
     if key:
         KEYFILE.parent.mkdir(parents=True, exist_ok=True)
         KEYFILE.write_bytes(key.encode("ascii"))

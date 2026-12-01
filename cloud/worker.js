@@ -1646,6 +1646,246 @@ async function exportCustomers(env) {
     rows.map((c) => [c.phone_norm, c.name, c.kind, c.business, c.tags, c.notes, c.follow_up, c.orders, c.spent, c.quotes, c.first_at || "", c.last_order || ""]));
 }
 
+// ---------- Instagram + Facebook Page posts (owner, 2026-12-01: "7 a day") ----------
+// docs/instagram/make_carousels.py draws the carousels and stories; docs/instagram/social_upload.py sends the pictures
+// here (social_img) and loads the queue (social_posts). The SocialClock Durable Object wakes every 5 minutes (an alarm,
+// no cron: the account is at its cron limit) and, in each of the 7 daily slots, posts the next carousel on the Page
+// (unpublished photos, then one feed post) and on Instagram (items, carousel, publish), then its story. Morocco = UTC.
+// The Meta token is the Worker secret META_TOKEN (the Almas5 Manager system user); the Page token is asked for it.
+
+const SOCIAL = { page: "1378518105352280", ig: "17841477424722777", ver: "v24.0" };
+const SLOTS = [540, 680, 820, 960, 1100, 1240, 1380]; // minutes after midnight UTC: 09:00, 11:20 ... 23:00
+const SLOT_GRACE = 90; // a slot missed by more than this (the clock was asleep) is skipped, never posted late at night
+const IMG_NAME = /^[a-z0-9][a-z0-9._-]{0,80}\.jpg$/;
+const IMG_MAX = 1800000;
+const SOCIAL_TRIES = 3;
+
+function slotNow(now) {
+  const d = new Date(now), m = d.getUTCHours() * 60 + d.getUTCMinutes();
+  for (let i = SLOTS.length - 1; i >= 0; i--) {
+    if (m >= SLOTS[i]) return m - SLOTS[i] <= SLOT_GRACE ? d.toISOString().slice(0, 10) + "#" + i : "";
+  }
+  return "";
+}
+
+async function graph(env, method, path, params, tok) {
+  const u = `https://graph.facebook.com/${SOCIAL.ver}/${path}`;
+  const qs = new URLSearchParams(params || {}).toString();
+  try {
+    const r = await fetch(method === "GET" ? u + (qs ? "?" + qs : "") : u, {
+      method, headers: { Authorization: "Bearer " + tok, ...(method === "GET" ? {} : { "Content-Type": "application/x-www-form-urlencoded" }) },
+      body: method === "GET" ? undefined : qs,
+    });
+    const d = await r.json().catch(() => ({}));
+    return d && d.error ? { ok: false, error: String(d.error.message || "error").slice(0, 200) } : { ok: r.ok, data: d };
+  } catch (e) {
+    return { ok: false, error: "network: " + String(e && e.message).slice(0, 120) };
+  }
+}
+
+async function pageToken(env) {
+  if (!env.META_TOKEN) throw new Error("no META_TOKEN secret");
+  const r = await graph(env, "GET", "me/accounts", { fields: "id,access_token", limit: "50" }, env.META_TOKEN);
+  const a = r.ok && (r.data.data || []).find((x) => x.id === SOCIAL.page);
+  if (!a) throw new Error("the token does not reach the Page: " + (r.error || "not listed"));
+  return a.access_token;
+}
+
+async function igReady(env, id, tok) {
+  for (let i = 0; i < 15; i++) {
+    const r = await graph(env, "GET", id, { fields: "status_code" }, tok);
+    const s = r.ok && r.data.status_code;
+    if (s === "FINISHED") return true;
+    if (s === "ERROR" || s === "EXPIRED") return false;
+    await new Promise((res) => setTimeout(res, 3000));
+  }
+  return false;
+}
+
+// Instagram can answer "limit reached" and publish anyway: read the profile before calling a failure a failure
+async function igPublish(env, creation, caption, tok) {
+  const r = await graph(env, "POST", `${SOCIAL.ig}/media_publish`, { creation_id: creation }, tok);
+  if (r.ok && r.data.id) return { id: r.data.id };
+  await new Promise((res) => setTimeout(res, 8000));
+  const firstLine = (caption || "").split(NL)[0];
+  if (firstLine) {
+    const m = await graph(env, "GET", `${SOCIAL.ig}/media`, { fields: "id,caption", limit: "5" }, tok);
+    const hit = m.ok && (m.data.data || []).find((x) => (x.caption || "").startsWith(firstLine));
+    if (hit) return { id: hit.id };
+  }
+  return { error: r.error || "publish refused" };
+}
+
+async function socialPost(env, p, base, tok, ptok) {
+  const out = {};
+  const slides = JSON.parse(p.slides || "[]");
+  const url = (n) => `${base}/social/img/${n}`;
+  if (!p.fb_id && p.fb) {
+    const ids = [];
+    for (const n of slides) {
+      const r = await graph(env, "POST", `${SOCIAL.page}/photos`, { url: url(n), published: "false" }, ptok);
+      if (!r.ok || !r.data.id) return { where: "facebook", error: r.error || "photo refused" };
+      ids.push(r.data.id);
+    }
+    const f = { message: p.fb };
+    ids.forEach((id, i) => { f[`attached_media[${i}]`] = JSON.stringify({ media_fbid: id }); });
+    const r = await graph(env, "POST", `${SOCIAL.page}/feed`, f, ptok);
+    if (!r.ok || !r.data.id) return { where: "facebook", error: r.error || "post refused" };
+    await env.DB.prepare("update social_posts set fb_id = ?, fb_at = ? where id = ?").bind(r.data.id, nowIso(), p.id).run();
+    out.fb = r.data.id;
+  }
+  if (!p.ig_id && p.ig) {
+    const kids = [];
+    for (const n of slides) {
+      const c = await graph(env, "POST", `${SOCIAL.ig}/media`, { image_url: url(n), is_carousel_item: "true" }, tok);
+      if (!c.ok || !c.data.id) return { where: "instagram", error: c.error || "item refused", ...out };
+      kids.push(c.data.id);
+    }
+    for (const k of kids) if (!(await igReady(env, k, tok))) return { where: "instagram", error: "item not ready", ...out };
+    const c = await graph(env, "POST", `${SOCIAL.ig}/media`, { media_type: "CAROUSEL", children: kids.join(","), caption: p.ig }, tok);
+    if (!c.ok || !c.data.id) return { where: "instagram", error: c.error || "carousel refused", ...out };
+    if (!(await igReady(env, c.data.id, tok))) return { where: "instagram", error: "carousel not ready", ...out };
+    const pub = await igPublish(env, c.data.id, p.ig, tok);
+    if (!pub.id) return { where: "instagram", error: pub.error, ...out };
+    await env.DB.prepare("update social_posts set ig_id = ?, ig_at = ? where id = ?").bind(pub.id, nowIso(), p.id).run();
+    out.ig = pub.id;
+  }
+  if (!p.story_id && p.story) {
+    const c = await graph(env, "POST", `${SOCIAL.ig}/media`, { media_type: "STORIES", image_url: url(p.story) }, tok);
+    if (!c.ok || !c.data.id) return { where: "story", error: c.error || "story refused", ...out };
+    if (!(await igReady(env, c.data.id, tok))) return { where: "story", error: "story not ready", ...out };
+    const r = await graph(env, "POST", `${SOCIAL.ig}/media_publish`, { creation_id: c.data.id }, tok);
+    if (!r.ok || !r.data.id) return { where: "story", error: r.error || "story publish refused", ...out };
+    await env.DB.prepare("update social_posts set story_id = ?, story_at = ? where id = ?").bind(r.data.id, nowIso(), p.id).run();
+    out.story = r.data.id;
+  }
+  return out;
+}
+
+async function socialTick(env, now, force) {
+  if (!force) {
+    if ((await setting(env, "social_on")) !== "1") return { ok: false, why: "off" };
+    const slot = slotNow(now);
+    if (!slot) return { ok: false, why: "outside the posting hours" };
+    if ((await setting(env, "social_slot")) === slot) return { ok: false, why: "slot done" };
+    await setSetting(env, "social_slot", slot); // one attempt per slot, success or not: never two posts in one slot
+  }
+  const p = await first(env, "select * from social_posts where skipped = 0 and (fb_id = '' or ig_id = '' or (story <> '' and story_id = '')) order by seq limit 1");
+  if (!p) return { ok: false, why: "queue empty" };
+  const base = await setting(env, "social_base");
+  if (!base) return { ok: false, why: "no base url (run social/start)" };
+  let r;
+  try {
+    r = await socialPost(env, p, base, env.META_TOKEN, await pageToken(env));
+  } catch (e) {
+    r = { where: "token", error: String(e && e.message).slice(0, 200) };
+  }
+  if (r.error) {
+    const tries = (p.tries || 0) + 1;
+    await env.DB.prepare("update social_posts set tries = ?, err = ?, skipped = ? where id = ?")
+      .bind(tries, `${r.where}: ${r.error}`.slice(0, 300), tries >= SOCIAL_TRIES ? 1 : 0, p.id).run();
+    return { ok: false, id: p.id, ...r };
+  }
+  await env.DB.prepare("update social_posts set err = '' where id = ?").bind(p.id).run();
+  return { ok: true, id: p.id, ...r };
+}
+
+async function socialStatus(env) {
+  const rows = await all(env, "select id, seq, kind, name, fb_id, ig_id, story_id, fb_at, ig_at, story_at, tries, err, skipped from social_posts order by seq");
+  const imgs = await all(env, "select name from social_img");
+  const done = rows.filter((r) => r.fb_id && r.ig_id).length;
+  const next = rows.find((r) => !r.skipped && (!r.fb_id || !r.ig_id || !r.story_id));
+  return { ok: true, on: (await setting(env, "social_on")) === "1", base: await setting(env, "social_base"),
+    last_slot: await setting(env, "social_slot"), slots: SLOTS.map((m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`),
+    queued: rows.length, done, skipped: rows.filter((r) => r.skipped).length, left: rows.filter((r) => !r.skipped && !(r.fb_id && r.ig_id)).length,
+    next: next ? next.id : "", images: imgs.map((x) => x.name), errors: rows.filter((r) => r.err).map((r) => ({ id: r.id, err: r.err, tries: r.tries, skipped: r.skipped })),
+    posted: rows.filter((r) => r.fb_id || r.ig_id).slice(-20) };
+}
+
+async function socialQueue(env, b) {
+  const items = Array.isArray(b.items) ? b.items : [];
+  const max = (await first(env, "select max(seq) m from social_posts")) || {};
+  let seq = Number(max.m || 0), n = 0;
+  const stmts = [];
+  for (const it of items.slice(0, 500)) {
+    const id = text(it.id, 80);
+    const slides = (Array.isArray(it.slides) ? it.slides : []).filter((s) => IMG_NAME.test(String(s))).slice(0, 10);
+    if (!id || !slides.length) continue;
+    const story = IMG_NAME.test(String(it.story || "")) ? String(it.story) : "";
+    stmts.push(env.DB.prepare("insert into social_posts (id, seq, kind, name, slides, story, fb, ig) values (?, ?, ?, ?, ?, ?, ?, ?) " +
+      "on conflict(id) do update set kind = excluded.kind, name = excluded.name, slides = excluded.slides, story = excluded.story, fb = excluded.fb, ig = excluded.ig")
+      .bind(id, ++seq, text(it.kind, 20), text(it.name, 120), JSON.stringify(slides), story, text(it.fb, 2200, true), text(it.ig, 2200, true)));
+    n++;
+  }
+  if (stmts.length) await env.DB.batch(stmts);
+  return { ok: true, loaded: n };
+}
+
+async function socialImgPut(req, env, name) {
+  if (!IMG_NAME.test(name)) throw new Http(400, "bad name");
+  const buf = await req.arrayBuffer();
+  const u = new Uint8Array(buf);
+  if (!u.length || u.length > IMG_MAX || u[0] !== 0xff || u[1] !== 0xd8) throw new Http(400, "not a jpeg");
+  await env.DB.prepare("insert into social_img (name, ct, data, at) values (?, 'image/jpeg', ?, ?) on conflict(name) do update set data = excluded.data, at = excluded.at")
+    .bind(name, u, nowIso()).run();
+  return { ok: true, name, bytes: u.length };
+}
+
+async function socialImgGet(env, name) {
+  if (!IMG_NAME.test(name)) throw new Http(404, "not found");
+  const r = await first(env, "select ct, data from social_img where name = ?", name);
+  if (!r) throw new Http(404, "not found");
+  const data = r.data instanceof Uint8Array ? r.data : new Uint8Array(r.data);
+  return new Response(data, { headers: { "Content-Type": r.ct, "Cache-Control": "public, max-age=86400", "X-Content-Type-Options": "nosniff" } });
+}
+
+async function socialAdmin(req, env, url) {
+  const path = url.pathname;
+  if (path === "/admin/api/social" && req.method === "GET") return json(await socialStatus(env));
+  if (path.startsWith("/admin/api/social/img/") && req.method === "PUT") return json(await socialImgPut(req, env, path.slice(22)));
+  if (req.method !== "POST") throw new Http(405, "method");
+  const b = await body(req);
+  switch (path) {
+    case "/admin/api/social/queue": return json(await socialQueue(env, b));
+    case "/admin/api/social/on":
+      await setSetting(env, "social_on", b.on ? "1" : "0");
+      return json(await socialStatus(env));
+    case "/admin/api/social/start": {
+      await setSetting(env, "social_base", url.origin);
+      if (!env.CLOCK) throw new Http(500, "no CLOCK binding");
+      const stub = env.CLOCK.get(env.CLOCK.idFromName("main"));
+      return json({ ok: true, armed: await (await stub.fetch("https://clock/arm")).text() });
+    }
+    case "/admin/api/social/run": return json(await socialTick(env, Date.now(), true));
+    case "/admin/api/social/skip":
+      await env.DB.prepare("update social_posts set skipped = ? where id = ?").bind(b.skip ? 1 : 0, text(b.id, 80)).run();
+      return json(await socialStatus(env));
+  }
+  throw new Http(404, "not found");
+}
+
+// the clock: a Durable Object whose alarm runs every 5 minutes and posts when a slot is due
+export class SocialClock {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env;
+  }
+  async fetch() {
+    await this.state.storage.setAlarm(Date.now() + 2000);
+    return new Response("armed");
+  }
+  async alarm() {
+    try {
+      const r = await socialTick(this.env, Date.now(), false);
+      if (r.ok || r.error) console.log("social", JSON.stringify(r));
+    } catch (e) {
+      console.error("social tick", e && e.stack ? e.stack : e);
+    } finally {
+      await this.state.storage.setAlarm(Date.now() + 5 * 60 * 1000);
+    }
+  }
+}
+
 // ---------- admin routing ----------
 
 const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; " +
@@ -1661,6 +1901,12 @@ async function admin(req, env, url) {
   const path = url.pathname;
   if (path === "/admin" || path === "/admin/") return asset("index.html");
   if (path === "/admin/app.js" || path === "/admin/app.css") return asset(path.slice(7));
+  // the laptop's uploader (docs/instagram/social_upload.py) signs in with the admin key itself, no cookie
+  const auth = req.headers.get("Authorization") || "";
+  if (path.startsWith("/admin/api/social") && auth.startsWith("Bearer ")) {
+    if (!env.ADMIN_KEY || !(await secretEquals(env, auth.slice(7), env.ADMIN_KEY))) throw new Http(401, "key");
+    return socialAdmin(req, env, url);
+  }
   if (path.startsWith("/admin/api/") && req.method === "POST") {
     // CSRF: a cross-site form cannot set a custom header or a JSON content type; a foreign Origin is refused too
     const origin = req.headers.get("Origin");
@@ -1676,6 +1922,7 @@ async function admin(req, env, url) {
   // the page's first "am I signed in?" question answers 200 either way: a 401 there is a console error in every browser
   if (path === "/admin/api/me" && req.method === "GET") return json({ ok: true, admin: await isAdmin(req, env) });
   if (!(await isAdmin(req, env))) throw new Http(401, "login");
+  if (path.startsWith("/admin/api/social")) return socialAdmin(req, env, url);
   const p = url.searchParams;
   if (req.method === "GET") {
     switch (path) {
@@ -1894,6 +2141,7 @@ async function route(req, env) {
     return json({ ok: true, db: !!(r && r.x === 1) });
   }
   if (path === "/") return new Response(null, { status: 302, headers: { Location: "/admin" } });
+  if (path.startsWith("/social/img/") && req.method === "GET") return socialImgGet(env, path.slice(12));
   await loadRules(env);
   if (path.startsWith("/public/")) return publicApi(req, env, url);
   if (path.startsWith("/ingest/")) {

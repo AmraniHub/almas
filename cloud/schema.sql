@@ -200,3 +200,28 @@ create table if not exists pushes (
   note text not null default ''
 );
 create index if not exists pushes_at on pushes (at);
+
+-- the Instagram + Facebook Page queue (owner, 2026-12-01: "7 a day"): one carousel per slot, 09:00 to 23:00 Morocco
+-- time, posted by the SocialClock Durable Object's alarm. slides and story are picture names in social_img.
+create table if not exists social_posts (
+  id text primary key,
+  seq integer not null,
+  kind text not null default '',
+  name text not null default '',
+  slides text not null default '[]',
+  story text not null default '',
+  fb text not null default '',
+  ig text not null default '',
+  fb_id text not null default '',
+  ig_id text not null default '',
+  story_id text not null default '',
+  fb_at text not null default '',
+  ig_at text not null default '',
+  story_at text not null default '',
+  tries integer not null default 0,
+  err text not null default '',
+  skipped integer not null default 0
+);
+create index if not exists social_posts_seq on social_posts (seq);
+-- the pictures Instagram and Facebook fetch by URL (/social/img/<name>), JPEG bytes
+create table if not exists social_img (name text primary key, ct text not null default 'image/jpeg', data blob not null, at text not null);

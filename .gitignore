@@ -53,3 +53,7 @@ cloud/.cloud.json
 docs/instagram/highlights/[0-9]*.png
 docs/instagram/stories/*/
 docs/instagram/__pycache__/
+# carousels and posts are rebuilt by make_carousels.py / make_posts.py and live on the back office: keep the sheets and the queue
+docs/instagram/carousels/*.jpg
+!docs/instagram/carousels/sheet*.jpg
+docs/instagram/posts/*.jpg
