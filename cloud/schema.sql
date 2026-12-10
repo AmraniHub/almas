@@ -223,5 +223,11 @@ create table if not exists social_posts (
   skipped integer not null default 0
 );
 create index if not exists social_posts_seq on social_posts (seq);
+-- a post that must wait for its day (the big-day countdown, 2026-12-10): not posted before day (YYYY-MM-DD, Morocco =
+-- UTC), and first in line once its day has come
+create table if not exists social_due (
+  id text primary key,
+  day text not null
+);
 -- the pictures Instagram and Facebook fetch by URL (/social/img/<name>), JPEG bytes
 create table if not exists social_img (name text primary key, ct text not null default 'image/jpeg', data blob not null, at text not null);

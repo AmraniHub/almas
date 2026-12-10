@@ -171,3 +171,17 @@ test("a slot missed by more than 90 minutes is not posted late", async () => {
     Date.now = realNow;
   }
 });
+
+test("a dated post waits for its day, then goes first in line (the big-day countdown)", async () => {
+  await env.DB.prepare("insert into settings (k, v) values ('social_base', ?)").bind(BASE).run();
+  const items = [item("a"), { ...item("later"), due: "2999-01-01" }, { ...item("today"), due: "2000-01-01" }, item("b")];
+  assert.equal((await (await call("/admin/api/social/queue", { method: "POST", body: { items } })).json()).loaded, 4);
+  const run = async () => (await (await call("/admin/api/social/run", { method: "POST", body: {} })).json()).id;
+  assert.equal(await run(), "today");  // its day has come: ahead of the older carousels
+  assert.equal(await run(), "a");
+  assert.equal(await run(), "b");
+  assert.equal(await run(), undefined); // "later" is not posted before its day
+  // re-queued without a date, it loses the wait
+  await call("/admin/api/social/queue", { method: "POST", body: { items: [item("later")] } });
+  assert.equal(await run(), "later");
+});

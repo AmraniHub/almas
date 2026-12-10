@@ -1770,7 +1770,10 @@ async function socialTick(env, now, force) {
     if ((await setting(env, "social_slot")) === slot) return { ok: false, why: "slot done" };
     await setSetting(env, "social_slot", slot); // one attempt per slot, success or not: never two posts in one slot
   }
-  const p = await first(env, "select * from social_posts where skipped = 0 and (fb_id = '' or ig_id = '' or (story <> '' and story_id = '')) order by seq limit 1");
+  const today = new Date(now).toISOString().slice(0, 10);
+  const p = await first(env, "select p.* from social_posts p left join social_due d on d.id = p.id where p.skipped = 0 and " +
+    "(p.fb_id = '' or p.ig_id = '' or (p.story <> '' and p.story_id = '')) and (d.day is null or d.day <= ?) " +
+    "order by (d.day is not null) desc, p.seq limit 1", today);
   if (!p) return { ok: false, why: "queue empty" };
   const base = await setting(env, "social_base");
   if (!base) return { ok: false, why: "no base url (run social/start)" };
@@ -1812,6 +1815,9 @@ async function socialQueue(env, b) {
     const slides = (Array.isArray(it.slides) ? it.slides : []).filter((s) => IMG_NAME.test(String(s))).slice(0, 10);
     if (!id || !slides.length) continue;
     const story = IMG_NAME.test(String(it.story || "")) ? String(it.story) : "";
+    const due = /^\d{4}-\d{2}-\d{2}$/.test(String(it.due || "")) ? String(it.due) : "";
+    stmts.push(due ? env.DB.prepare("insert into social_due (id, day) values (?, ?) on conflict(id) do update set day = excluded.day").bind(id, due)
+      : env.DB.prepare("delete from social_due where id = ?").bind(id));
     stmts.push(env.DB.prepare("insert into social_posts (id, seq, kind, name, slides, story, fb, ig) values (?, ?, ?, ?, ?, ?, ?, ?) " +
       "on conflict(id) do update set kind = excluded.kind, name = excluded.name, slides = excluded.slides, story = excluded.story, fb = excluded.fb, ig = excluded.ig")
       .bind(id, ++seq, text(it.kind, 20), text(it.name, 120), JSON.stringify(slides), story, text(it.fb, 2200, true), text(it.ig, 2200, true)));
